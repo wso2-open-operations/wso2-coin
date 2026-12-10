@@ -77,12 +77,18 @@ func newFixture(t *testing.T, stock int) *fixture {
 
 func (f *fixture) pendingOrder(t *testing.T, email string, qty int) (*repository.Order, error) {
 	t.Helper()
+	return f.pendingOrderAs(t, email, "Test User", qty)
+}
+
+// pendingOrderAs is pendingOrder with the buyer's name on the order.
+func (f *fixture) pendingOrderAs(t *testing.T, email, name string, qty int) (*repository.Order, error) {
+	t.Helper()
 	ctx := context.Background()
 	if _, err := f.s.AddToCart(ctx, email, f.variantID, qty); err != nil {
 		t.Fatal(err)
 	}
 	return f.s.CreatePendingOrder(ctx, repository.NewOrder{
-		ID: uuid.Must(uuid.NewV7()).String(), UserEmail: email, UserID: "u-" + email, UserName: "Test User",
+		ID: uuid.Must(uuid.NewV7()).String(), UserEmail: email, UserID: "u-" + email, UserName: name,
 		OfficeID: f.officeID, OfficeName: "Colombo office", WalletAddress: "0xuser", IdempotencyKey: uuid.NewString(),
 		Check: func(items []repository.CartItem) (int64, error) {
 			var total int64
@@ -101,6 +107,275 @@ func (f *fixture) stock(t *testing.T) (onHand, reserved int) {
 		t.Fatal(err)
 	}
 	return d.Variants[0].OnHand, d.Variants[0].Reserved
+}
+
+func TestOrderReportsCountOnlyPaidOrders(t *testing.T) {
+	f := newFixture(t, 10)
+	ctx := context.Background()
+	paid := func(email string, qty int, to ...orders.Status) *repository.Order {
+		t.Helper()
+		o, err := f.pendingOrder(t, email, qty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.s.ConfirmOrder(ctx, o.ID); !ok || err != nil {
+			t.Fatalf("confirm = %v %v", ok, err)
+		}
+		for _, s := range to {
+			if _, err := f.s.TransitionOrder(ctx, o.OrderNo, s, admin, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return o
+	}
+	ann := paid("ann@example.com", 2)
+	bob := paid("bob@example.com", 3, orders.ReadyForPickup, orders.Collected)
+	if _, err := f.pendingOrder(t, "ann@example.com", 1); err != nil { // never paid: not a sale
+		t.Fatal(err)
+	}
+	refused, err := f.pendingOrder(t, "cy@example.com", 2) // payment refused: not a sale
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.s.FailOrder(ctx, refused.ID, repository.Failure{Code: "insufficient_funds"}); !ok || err != nil {
+		t.Fatalf("fail = %v %v", ok, err)
+	}
+	from, to := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+
+	sales, err := f.s.ProductSales(ctx, from, to)
+	if err != nil || len(sales) != 1 {
+		t.Fatalf("product sales = %+v, %v; want one product", sales, err)
+	}
+	if s := sales[0]; s.ProductID != f.productID || s.Slug != "wso2-hoodie" || s.Units != 5 || s.Orders != 2 ||
+		s.Coins != ann.Total+bob.Total {
+		t.Fatalf("product sales = %+v; want 5 units in 2 orders for %d coins", s, ann.Total+bob.Total)
+	}
+	if past, err := f.s.ProductSales(ctx, from.Add(-48*time.Hour), from); err != nil || len(past) != 0 {
+		t.Fatalf("an earlier window = %+v, %v; want none", past, err)
+	}
+
+	lines, truncated, err := f.s.UserPurchases(ctx, "ann@example.com", 100)
+	if err != nil || len(lines) != 1 || truncated {
+		t.Fatalf("ann's purchases = %+v, %v, %v; want the paid order only", lines, truncated, err)
+	}
+	if l := lines[0]; l.OrderNo != ann.OrderNo || l.Quantity != 2 || l.Status != "CONFIRMED" || l.SKU == "" ||
+		l.OfficeName != "Colombo office" || l.UnitPrice*2 != ann.Total {
+		t.Fatalf("ann's line = %+v", l)
+	}
+	if none, truncated, err := f.s.UserPurchases(ctx, "nobody@example.com", 100); err != nil || len(none) != 0 || truncated {
+		t.Fatalf("nobody's purchases = %+v, %v, %v", none, truncated, err)
+	}
+	if none, _, err := f.s.UserPurchases(ctx, "cy@example.com", 100); err != nil || len(none) != 0 {
+		t.Fatalf("cy's purchases = %+v, %v; want none: the order failed", none, err)
+	}
+
+	top, err := f.s.TopSpenders(ctx, from, to, 10)
+	if err != nil || len(top) != 2 || top[0].Email != "bob@example.com" || top[0].Coins != bob.Total || top[0].Orders != 1 ||
+		top[0].Name != "Test User" || top[1].Email != "ann@example.com" || top[1].Coins != ann.Total {
+		t.Fatalf("top spenders = %+v, %v; want bob then ann, paid orders only", top, err)
+	}
+	if one, err := f.s.TopSpenders(ctx, from, to, 1); err != nil || len(one) != 1 || one[0].Email != "bob@example.com" {
+		t.Fatalf("top 1 = %+v, %v", one, err)
+	}
+}
+
+// A person's purchases stop at the line limit on an order boundary: an order that doesn't fit in full is left out,
+// so its lines never come out without the rest, and the cut is reported.
+func TestUserPurchasesKeepWholeOrdersAndReportTheCut(t *testing.T) {
+	f := newFixture(t, 10)
+	ctx := context.Background()
+	cats, err := f.s.Categories(ctx)
+	if err != nil || len(cats) == 0 {
+		t.Fatalf("categories = %v, %v", cats, err)
+	}
+	mug, err := f.s.CreateProduct(ctx, admin, repository.ProductInput{Name: "WSO2 Mug", Slug: "wso2-mug",
+		CategoryID: cats[0].ID, Price: 40, RestockPolicy: "RESTOCKABLE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetProductStatus(ctx, admin, mug.Product.ID, "ACTIVE", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.RecordStockMovement(ctx, admin, mug.Variants[0].ID, repository.MoveReceive, 5, ""); err != nil {
+		t.Fatal(err)
+	}
+	const email = "ann@example.com"
+	paid := func(withMug bool) string {
+		t.Helper()
+		if withMug {
+			if _, err := f.s.AddToCart(ctx, email, mug.Variants[0].ID, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		o, err := f.pendingOrder(t, email, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.s.ConfirmOrder(ctx, o.ID); !ok || err != nil {
+			t.Fatalf("confirm = %v %v", ok, err)
+		}
+		return o.OrderNo
+	}
+	// Newest first, the lines are: third (1 line), second (2 lines), first (1 line).
+	first, second, third := paid(false), paid(true), paid(false)
+
+	for _, c := range []struct {
+		limit     int
+		want      []string // order number of each line
+		truncated bool
+	}{
+		{4, []string{third, second, second, first}, false},
+		{10, []string{third, second, second, first}, false},
+		{3, []string{third, second, second}, true}, // the cut falls between orders
+		{2, []string{third}, true},                 // the cut falls inside second: all of it goes
+		{1, []string{third}, true},
+	} {
+		lines, truncated, err := f.s.UserPurchases(ctx, email, c.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, l := range lines {
+			got = append(got, l.OrderNo)
+		}
+		if !slices.Equal(got, c.want) || truncated != c.truncated {
+			t.Errorf("limit %d = %v, truncated %v; want %v, %v", c.limit, got, truncated, c.want, c.truncated)
+		}
+	}
+}
+
+// A report run is an admin action, with what it asked for.
+func TestReportRunsAreAudited(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	from, to := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := f.s.RecordReportRun(ctx, admin, repository.ReportTopSpenders, repository.ReportRun{From: &from, To: &to, Limit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RecordReportRun(ctx, admin, repository.ReportUserPurchases, repository.ReportRun{Limit: 5000, Email: "you@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := f.s.AuditEvents(ctx, 2, 0, true)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("audit = %+v, %v", events, err)
+	}
+	purchases, spenders := events[0], events[1]
+	if purchases.Action != "report_user_purchases" || purchases.EntityType != "report" || purchases.EntityID != "user_purchases" ||
+		purchases.ActorEmail != admin.Email {
+		t.Fatalf("user purchases row = %+v", purchases)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(purchases.Detail, &detail); err != nil || detail["email"] != "you@example.com" ||
+		detail["limit"] != float64(5000) || detail["from"] != nil || len(detail) != 2 {
+		t.Fatalf("user purchases detail = %s, %v", purchases.Detail, err)
+	}
+	if spenders.Action != "report_top_spenders" || spenders.EntityType != "report" || spenders.EntityID != "top_spenders" {
+		t.Fatalf("top spenders row = %+v", spenders)
+	}
+	detail = nil
+	if err := json.Unmarshal(spenders.Detail, &detail); err != nil || detail["from"] != "2026-11-01T00:00:00Z" ||
+		detail["to"] != "2026-12-01T00:00:00Z" || detail["limit"] != float64(20) || detail["email"] != nil {
+		t.Fatalf("top spenders detail = %s, %v", spenders.Detail, err)
+	}
+}
+
+// Report runs are for Fulfilment Ops only (a user-purchases run names the person looked up): withReports false
+// leaves them out of the page and the total, and keeps every other admin action.
+func TestAuditEventsWithoutReportsLeaveOutReportRuns(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	if err := f.s.RecordReportRun(ctx, admin, repository.ReportUserPurchases, repository.ReportRun{Limit: 5000, Email: "you@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.SaveCategory(ctx, admin, repository.Category{Slug: "drinkware", Name: "Drinkware"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RecordReportRun(ctx, admin, repository.ReportTopSpenders, repository.ReportRun{Limit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	all, allTotal, err := f.s.AuditEvents(ctx, 50, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := 0
+	for _, e := range all {
+		if e.EntityType == repository.ReportEntityType {
+			reports++
+		}
+	}
+	if reports != 2 || allTotal != len(all) {
+		t.Fatalf("with reports = %d rows (%d reports), total %d", len(all), reports, allTotal)
+	}
+
+	rest, total, err := f.s.AuditEvents(ctx, 50, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != allTotal-2 || len(rest) != total {
+		t.Fatalf("without reports = %d rows, total %d; want %d", len(rest), total, allTotal-2)
+	}
+	for _, e := range rest {
+		if e.EntityType == repository.ReportEntityType || strings.Contains(string(e.Detail), "you@example.com") {
+			t.Fatalf("report run shown without reports: %+v", e)
+		}
+	}
+	if len(rest) == 0 || rest[0].EntityType != "category" {
+		t.Fatalf("newest without reports = %+v, want the category write", rest)
+	}
+
+	// Paging counts only the rows shown: one row per page still walks every non-report row.
+	page, _, err := f.s.AuditEvents(ctx, 1, 1, false)
+	if err != nil || len(page) != 1 || page[0].ID != rest[1].ID {
+		t.Fatalf("page 2 = %+v, %v; want %+v", page, err, rest[1])
+	}
+}
+
+// TopSpenders ranks equal coins by more orders first, then by email, and names each person by their latest order.
+func TestTopSpendersBreaksTiesAndTakesTheLatestName(t *testing.T) {
+	f := newFixture(t, 20)
+	ctx := context.Background()
+	paid := func(email, name string, qty int) *repository.Order {
+		t.Helper()
+		o, err := f.pendingOrderAs(t, email, name, qty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.s.ConfirmOrder(ctx, o.ID); !ok || err != nil {
+			t.Fatalf("confirm = %v %v", ok, err)
+		}
+		return o
+	}
+	// zed spends two units' worth in two orders; yan, then wes, spend the same in one order each.
+	unit := paid("zed@example.com", "Zed", 1).Total
+	paid("yan@example.com", "Yan", 2)
+	paid("wes@example.com", "Wes", 2)
+	paid("zed@example.com", "Zed", 1)
+	// kim's name changes between orders. The latest name is not the first order's, nor the first or last by name.
+	for _, name := range []string{"Kim A", "Kim C", "Kim B"} {
+		paid("kim@example.com", name, 1)
+	}
+	// lee's latest order has no name (the token had none): the latest name there is counts. nan never had one.
+	for _, name := range []string{"Lee A", "Lee B", ""} {
+		paid("lee@example.com", name, 1)
+	}
+	paid("nan@example.com", "", 1)
+	from, to := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+
+	top, err := f.s.TopSpenders(ctx, from, to, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []repository.Spender{
+		{Email: "kim@example.com", Name: "Kim B", Orders: 3, Coins: 3 * unit},
+		{Email: "lee@example.com", Name: "Lee B", Orders: 3, Coins: 3 * unit},
+		{Email: "zed@example.com", Name: "Zed", Orders: 2, Coins: 2 * unit},
+		{Email: "wes@example.com", Name: "Wes", Orders: 1, Coins: 2 * unit},
+		{Email: "yan@example.com", Name: "Yan", Orders: 1, Coins: 2 * unit},
+		{Email: "nan@example.com", Name: "", Orders: 1, Coins: unit},
+	}
+	if !slices.Equal(top, want) {
+		t.Fatalf("top spenders = %+v\nwant %+v", top, want)
+	}
 }
 
 func TestRemovedProductOrdersStillFulfil(t *testing.T) {
@@ -420,7 +695,7 @@ func TestSelectHROfficeLinksAnOfficeAddedByHand(t *testing.T) {
 	if def, err := f.s.DefaultOfficeID(ctx, "new@example.com", func() *int { return &nine }); err != nil || def != kandy.ID {
 		t.Fatalf("HR office 9's default = %q, %v; want the linked office", def, err)
 	}
-	events, _, err := f.s.AuditEvents(ctx, 1, 0)
+	events, _, err := f.s.AuditEvents(ctx, 1, 0, true)
 	if err != nil || len(events) != 1 || events[0].Action != "office_linked" || events[0].EntityID != kandy.ID {
 		t.Fatalf("audit = %+v, %v; want office_linked", events, err)
 	}
@@ -773,7 +1048,7 @@ func TestAuditEventWithoutDetailReads(t *testing.T) {
 	if err := s.DeleteCategory(ctx, admin, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	events, _, err := s.AuditEvents(ctx, 50, 0)
+	events, _, err := s.AuditEvents(ctx, 50, 0, true)
 	if err != nil {
 		t.Fatalf("AuditEvents: %v", err)
 	}
@@ -1046,7 +1321,7 @@ func TestPhotosStoredInViewOrder(t *testing.T) {
 	if err := f.s.RecordPhotoUpload(ctx, admin, f.productID, repository.PhotoUploadDetail{View: "top", Path: "p", Bytes: 9, ContentType: "image/png"}); err != nil {
 		t.Fatal(err)
 	}
-	events, _, err := f.s.AuditEvents(ctx, 50, 0)
+	events, _, err := f.s.AuditEvents(ctx, 50, 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}

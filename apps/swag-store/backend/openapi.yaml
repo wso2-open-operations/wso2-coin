@@ -520,6 +520,11 @@ paths:
   /admin/audit-events:
     get:
       summary: "Admin actions, newest first"
+      description: >-
+        Either admin role. Report runs (entity type `report`, actions `report_product_sales`,
+        `report_user_purchases` and `report_top_spenders`) are listed only for a caller with the Fulfilment Ops
+        role, who runs the reports: a user-purchases run holds the e-mail looked up. For anyone else they are left
+        out of `items` and `total`, so paging walks only the rows shown.
       parameters:
         - name: "limit"
           in: "query"
@@ -1051,6 +1056,97 @@ paths:
         "401":
           "$ref": "#/components/responses/Error"
         "403":
+          "$ref": "#/components/responses/Error"
+  /admin/reports/product-sales:
+    post:
+      summary: "Units, orders and coins of every product sold in a time window (CSV)"
+      description: >-
+        Only paid orders count (confirmed, ready for pickup or collected), by when they were placed. Failed orders are left out, including those failed with payment_mismatch, whose coins may have moved, until they are resolved. Columns: product, slug, unitsSold, orders, coins; most units first. The slug tells apart products of the same name. The window is at most 366 days (400 "The window can be at most 366 days."). Each run is recorded in the admin actions (report_product_sales) before the report is read; when that fails the answer is 500 and no report is sent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ReportWindow"
+      responses:
+        "200":
+          description: "A CSV download"
+          content:
+            text/csv:
+              schema:
+                type: "string"
+        "400":
+          "$ref": "#/components/responses/Error"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/reports/user-purchases:
+    post:
+      summary: "Every line of one person's paid orders (CSV)"
+      description: >-
+        Newest order first, up to 5,000 lines of whole orders: an order that doesn't fit in full is left out, so each order's lines add up to its total. When orders were left out, the X-Report-Truncated header is "true"; it is absent when the report is complete (CORS exposes it). Product and option names are as bought. Columns: orderNo, placedAt, status, office, product, option, sku, quantity, unitPrice, lineTotal. A POST so the address never goes into a URL. Each run is recorded in the admin actions (report_user_purchases, with the address in lower case) before the report is read; when that fails the answer is 500 and no report is sent. /admin/audit-events shows that row to Fulfilment Ops only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/UserPurchasesReport"
+      responses:
+        "200":
+          description: "A CSV download"
+          headers:
+            X-Report-Truncated:
+              description: "\"true\" when orders were left out to stay within 5,000 lines; absent when the report is complete."
+              schema:
+                type: "string"
+                enum:
+                  - "true"
+          content:
+            text/csv:
+              schema:
+                type: "string"
+        "400":
+          "$ref": "#/components/responses/Error"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
+          "$ref": "#/components/responses/Error"
+  /admin/reports/top-spenders:
+    post:
+      summary: "The people who spent the most coins in a time window (CSV)"
+      description: >-
+        Only paid orders count, by when they were placed; failed orders, payment_mismatch included, are left out until they are resolved. Ties go to more orders, then by email. Columns: rank, email, name, orders, coins. The name is the latest non-blank one on the person's orders, or empty when none has one. The window is at most 366 days (400 "The window can be at most 366 days."). Each run is recorded in the admin actions (report_top_spenders) before the report is read; when that fails the answer is 500 and no report is sent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/TopSpendersReport"
+      responses:
+        "200":
+          description: "A CSV download"
+          content:
+            text/csv:
+              schema:
+                type: "string"
+        "400":
+          "$ref": "#/components/responses/Error"
+        "401":
+          "$ref": "#/components/responses/Error"
+        "403":
+          "$ref": "#/components/responses/Error"
+        "429":
+          "$ref": "#/components/responses/Error"
+        "500":
           "$ref": "#/components/responses/Error"
   /admin/orders/{orderNo}:
     get:
@@ -2331,6 +2427,47 @@ components:
               free:
                 type: "integer"
                 format: "int64"
+    ReportWindow:
+      type: "object"
+      properties:
+        from:
+          type: "string"
+          description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
+        to:
+          type: "string"
+          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant. The window, counted after a date takes in its day, is at most 366 days (as dates, 2025-01-01 to 2026-01-01 is the longest)."
+      required:
+        - "from"
+        - "to"
+      additionalProperties: false
+    UserPurchasesReport:
+      type: "object"
+      properties:
+        email:
+          type: "string"
+          maxLength: 320
+          description: "Matched without regard to case."
+      required:
+        - "email"
+      additionalProperties: false
+    TopSpendersReport:
+      type: "object"
+      properties:
+        from:
+          type: "string"
+          description: "A date (YYYY-MM-DD, from its UTC midnight) or an RFC 3339 time."
+        to:
+          type: "string"
+          description: "A date takes in that whole day (to the next UTC midnight), so it may equal from; a time is exclusive and must be after from. Both ends must fall in the years 1 to 9999 (UTC); a to past the end is held at its last instant. The window, counted after a date takes in its day, is at most 366 days (as dates, 2025-01-01 to 2026-01-01 is the longest)."
+        limit:
+          type: "integer"
+          minimum: 1
+          maximum: 500
+          default: 20
+      required:
+        - "from"
+        - "to"
+      additionalProperties: false
     OrderSearch:
       type: "object"
       properties:

@@ -271,18 +271,36 @@ no email, user id or token). Any other value (`null`, `true`, a number, an objec
 - **Shopper** (`PermAuthenticated`): `/users/me`, `/wallets`, `/categories`, `/products`, `/products/{slug}`,
   `/cart`, `/cart/summary`, `/cart/lines`, `/pickup-offices`, `/quotes`, `/orders`, `/orders/{orderNo}`,
   `/orders/{orderNo}/payments`, `/stock-alerts`.
-- **Admin, either role**: `/admin/dashboard`, `/admin/audit-events`.
+- **Admin, either role**: `/admin/dashboard`, `/admin/audit-events`. Both are filtered by role: the dashboard
+  holds only the counts for the caller's roles, and the audit log lists report runs (entity type `report`) only for
+  Fulfilment Ops, since a user-purchases run holds the e-mail looked up. For a Catalog Manager they are left out
+  of the page and the total.
 - **Catalog Manager**: `/admin/products…`, `/admin/variants/{id}/stock-movements`, `/admin/categories…`,
   `/admin/demand`.
 - **Fulfilment Ops**: `/admin/orders/search` (JSON or CSV), `/admin/orders/{orderNo}` (+ `/notes`),
-  `/admin/pickup-offices…`, `/admin/hr-offices`. Pickup offices are picked from the HR Entity's office list
-  (`companies { offices }`). A pick always answers 200 with the office, open: the first adds it, a later one
-  refreshes its name, address and country from HR, and when no office has the HR id yet, an office added by hand
-  (no HR id) with the same name in any case is linked instead of a new one being added (audit `office_linked`).
-  Edited here is only what HR doesn't supply: collection point (default Reception), hours, lead time (0 to 60
-  days), sort, and open/closed. `cmd/seed` adds its Colombo office without an HR id (it can't know HR's ids);
-  picking Colombo Office links it. The shopper's default office is the last order's while it is open, else the
-  office picked from their HR office (from the cached employee record, so HR is asked only then).
+  `/admin/pickup-offices…`, `/admin/hr-offices`, and the CSV reports over paid orders (`/admin/reports/…`). Pickup
+  offices are picked from the HR Entity's office list (`companies { offices }`). A pick always answers 200 with the
+  office, open: the first adds it, a later one refreshes its name, address and country from HR, and when no office has
+  the HR id yet, an office added by hand (no HR id) with the same name in any case is linked instead of a new one
+  being added (audit `office_linked`). Edited here is only what HR doesn't supply: collection point (default
+  Reception), hours, lead time (0 to 60 days), sort, and open/closed. `cmd/seed` adds its Colombo office without an HR
+  id (it can't know HR's ids); picking Colombo Office links it. The shopper's default office is the last order's while
+  it is open, else the office picked from their HR office (from the cached employee record, so HR is asked only then).
+  The reports: `/admin/reports/product-sales` and `/admin/reports/top-spenders` (a time window),
+  `/admin/reports/user-purchases` (one person, by e-mail). Failed orders stay out of them, including
+  `payment_mismatch` ones whose coins may have moved, until they are resolved.
+  - Each run writes a `swag_admin_actions` row before the report is read (action `report_product_sales`,
+    `report_user_purchases` or `report_top_spenders`, entity type `report`; the detail holds the window, the limit
+    and, for user purchases, the e-mail in lower case). If that row can't be written, the answer is 500 and no
+    report is sent. `/admin/audit-events` shows these rows to Fulfilment Ops only.
+  - A window is at most 366 days, counted after a date-only `to` takes in its day (400 `The window can be at most
+    366 days.`).
+  - Product sales columns: `product,slug,unitsSold,orders,coins`. The slug tells apart products of the same name.
+  - User purchases stop at 5,000 lines on an order boundary: an order that doesn't fit is left out whole. When
+    anything was left out, the response has `X-Report-Truncated: true`; the header is absent otherwise. The store's
+    CORS exposes it (`Access-Control-Expose-Headers`), and so must the gateway's CORS settings, or the webapp can't
+    read it.
+  - Top spenders are named by the latest non-blank name on their orders.
 - `GET /health` and `GET /health/dependencies` skip auth.
 
 ## Open items (confirm with the platform teams)
