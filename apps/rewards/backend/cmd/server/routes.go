@@ -87,6 +87,7 @@ func routeTable(a *app, readsPerMinute int) []routeDef {
 		permAuthn     = handler.PermAuthenticated
 		permPeopleOps = handler.PermPeopleOps
 		permCatalog   = handler.PermManageCatalog
+		permAudit     = handler.PermReadCatalogAudit
 		category      = catalog.KindCategory
 		subcategory   = catalog.KindSubcategory
 		activity      = catalog.KindActivity
@@ -111,8 +112,9 @@ func routeTable(a *app, readsPerMinute int) []routeDef {
 		{post, "/approvals/claims/:claimNo/approval", permAuthn, limitAdmin, a.approvals.Approve},
 
 		// Catalog management: the tree and its history are reads (the reads bucket); every write shares the admin bucket.
+		// People Operations may read the history too, and nothing else here (security review TM-14).
 		{get, "/admin/catalog", permCatalog, limitReads, a.admin.Tree},
-		{get, "/admin/catalog/audit", permCatalog, limitReads, a.admin.Audit},
+		{get, "/admin/catalog/audit", permAudit, limitReads, a.admin.Audit},
 		{post, "/admin/categories", permCatalog, limitAdmin, a.admin.CreateCategory},
 		{put, "/admin/categories/:id", permCatalog, limitAdmin, a.admin.UpdateCategory},
 		{post, "/admin/categories/:id/move", permCatalog, limitAdmin, a.admin.Move(category)},

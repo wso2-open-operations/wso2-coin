@@ -309,8 +309,8 @@ admin endpoint reads the token again; the roles `GET /users/me` returns are a co
 
 | Role (`roles` in `/users/me`) | Held by a member of | What it reaches |
 |---|---|---|
-| `people_ops` | a group of `AUTH_PEOPLE_OPS_GROUPS` | `GET /approvals/waiting`; any claim but their own to open and reject; the queue holds the People Operations claims and the House claims of a House with no group; the payments: `GET /admin/payments`, `POST /admin/payments/{claimNo}/retry` and `GET /admin/treasury` |
-| `catalog_manager` | a group of `AUTH_CATALOG_MANAGER_GROUPS` | The `manage_catalog` permission: `GET /admin/catalog`, its audit, and the catalog writes under `/admin` (see Catalog management) |
+| `people_ops` | a group of `AUTH_PEOPLE_OPS_GROUPS` | `GET /approvals/waiting`; any claim but their own to open and reject; the queue holds the People Operations claims and the House claims of a House with no group; the payments: `GET /admin/payments`, `POST /admin/payments/{claimNo}/retry` and `GET /admin/treasury`; the catalog's change history, `GET /admin/catalog/audit` (the `read_catalog_audit` permission; read only: the tree and the catalog writes are 403) |
+| `catalog_manager` | a group of `AUTH_CATALOG_MANAGER_GROUPS` | The `manage_catalog` permission: `GET /admin/catalog` and the catalog writes under `/admin` (see Catalog management); and the `read_catalog_audit` permission, `GET /admin/catalog/audit` |
 | `house_organizer` | a group of a House in `REWARDS_HOUSE_APPROVER_GROUPS` | That House's claims in their queue (`organizedHouseIds` lists the House ids) |
 
 Two kinds of approver hold no group: the lead a Lead claim goes to and the organizer the employee picked. A claim
@@ -368,7 +368,7 @@ replica, and a restart starts them again.
 | `POST /approvals/claims/{claimNo}/rejection` | Rejects a waiting claim the caller may decide, with `{version, reason}`; answers the `ApprovalClaim` as REJECTED; 400 `reason_required` or `reason_too_long`; 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict` | 60 a minute (`admin`) |
 | `POST /approvals/claims/{claimNo}/approval` | Approves a waiting claim the caller may decide, with `{version}`; answers the `ApprovalClaim` as APPROVED at once, with its `payment` `PENDING` (the `payment_retry` job pays it within a minute, see Payout); 403 `own_claim`; 404; 409 `already_decided`, `claim_withdrawn` or `state_conflict`; 409 `claimant_left` (HR no longer lists the employee as `Active` or `Marked leaver`, so the claim was rejected instead); 409 `claimant_not_found` (HR has no record of the employee; nothing written, the claim stays waiting); 503 `hr_unavailable` | 60 a minute (`admin`) |
 | `GET /admin/catalog` | The whole catalog for the manager, retired items too, in shelf order, each with its `version`: `{categories}`; Catalog Manager only (403 without the group) | 120 a minute (`reads`) |
-| `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id | 120 a minute (`reads`) |
+| `GET /admin/catalog/audit` | The change history, newest first (`?entityType=&entityId=&limit=&offset=`; `entityType` is `CATEGORY`, `SUBCATEGORY` or `ACTIVITY`), as `{items, total}`; 400 for another type or a bad id; Catalog Manager or People Operations (403 without either group) | 120 a minute (`reads`) |
 | `POST /admin/categories` | Adds a category at the end of the shelf with `{name, caption, icon?}` (`icon` left out or `null`: none): 201 `AdminCategory`; 400 `name_required`, `name_too_long`, `caption_too_long` or `icon_invalid` | 60 a minute (`admin`) |
 | `PUT /admin/categories/{id}` | Replaces a category's `{version, name, caption}`, and its `icon` when the body has one (left out: kept; `null`: cleared): 200 `AdminCategory`; 400 as for a create; 404; 409 `version_conflict` | 60 a minute (`admin`) |
 | `POST /admin/categories/{id}/move` | Swaps a category with its neighbour, `{direction: "up" \| "down"}`: 204; 404 | 60 a minute (`admin`) |
@@ -510,7 +510,9 @@ approver's request, and no payout error can reach it. The service logs `claim_ap
 activity, never a name, address or wallet.
 
 The catalog routes under `/admin/catalog` and `/admin/{categories,subcategories,activities}` need the Catalog Manager
-group (`AUTH_CATALOG_MANAGER_GROUPS`, `PermManageCatalog`); People Operations alone is 403. A create answers 201 with
+group (`AUTH_CATALOG_MANAGER_GROUPS`, `PermManageCatalog`); People Operations alone is 403. The one exception is the
+change history, `GET /admin/catalog/audit` (`PermReadCatalogAudit`), which People Operations may read too
+(`AUTH_PEOPLE_OPS_GROUPS`), so it can see who changed the catalog and when; it reaches no other catalog route. A create answers 201 with
 the item and a `PUT` 200 with the item as it is now, both with an empty list of children (read the tree again for
 those); a move, retirement, restoration and delete answer 204 and no body, and a retire of a retired item or a restore
 of an active one is 204 too, as a change is. A `PUT`, retirement, restoration or delete names the `version` it read
@@ -696,7 +698,8 @@ names the version it read, so a write made since is 409 `version_conflict` and n
 see. A move names none. A `PUT` that gives the item the values it already has changes nothing: it is the same 200 with
 the item at its current version, writes no audit row, spends no version and is not logged. The history outlives the
 items it describes: a deleted item's rows stay, and since its slug is never given again, a new item always starts at
-version 1 with a history of its own. `GET /admin/catalog/audit` lists it, newest first. The table holds the history to
+version 1 with a history of its own. `GET /admin/catalog/audit` lists it, newest first, to Catalog Managers and People
+Operations. The table holds the history to
 its shape: `action` is one of the seven words the code writes, and `before` is NULL exactly for a create and `after`
 exactly for a delete (the checks `ck_catalog_audit_action`, `ck_catalog_audit_before_json` and
 `ck_catalog_audit_after_json`).
@@ -748,8 +751,8 @@ leaves its claims in the queues and decidable.
 `action`, and never a name, a field or the actor; a refusal and a write that changed nothing (an edge move, a retire of
 a retired item, a `PUT` of the values the item has) log none.
 
-**People Operations is told.** Only Catalog Managers can read the history, so a manager could raise an activity's
-coins and a friend's claim would be paid within a minute with nobody else seeing it. A security review asked for an
+**People Operations is told.** A manager could raise an activity's coins and a friend's claim would be paid within a
+minute, before anyone read the history. A security review asked for an
 independent check, and the application owner chose an email to People Operations: a new activity, and an edit that
 changes an activity's coins, yearly limit, hackathon switch or approver, queue one `catalog_changed` email to
 `REWARDS_PEOPLE_OPS_EMAIL` (see Emails) in the write's own transaction, so it exists exactly when the write committed
@@ -757,9 +760,9 @@ and a refused write (a version conflict, a retired parent) leaves none. The hack
 the activity under the once-per-hackathon rule, which changes what can be claimed as a yearly limit does. An edit of
 the name, hint or limit wording alone, a `PUT` that changes nothing, a move, a retire, a restore, a delete and every
 write to a category or a sub-category send none. The email names the activity, its category and sub-category, each of
-the four terms (its value for a create, before and after for each one an edit changed), who made the write and when; it has no button, since the catalog's pages need
-the Catalog Manager permission, and says the change is in the catalog history. It is not a review step: the write
-stands whatever People Operations does, and nobody gets new read access.
+the four terms (its value for a create, before and after for each one an edit changed), who made the write and when; it has no button, and says the change is in the catalog history, which People
+Operations may read (`read_catalog_audit`, see Roles). It is not a review step: the write stands whatever People
+Operations does.
 
 ## Emails
 
