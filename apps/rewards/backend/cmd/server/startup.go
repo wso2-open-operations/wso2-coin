@@ -24,7 +24,8 @@ import (
 // warnDecodeOnly says at startup that tokens are decoded without a signature check, and, when the database is not
 // on this machine, that a hand-made token can then act on that database's data: the server listens on 127.0.0.1
 // only (ListenHost), so only someone on this machine can send one. A remote database is allowed in this mode for
-// a run that debugs against Stage data (security review TM-6). It says nothing with the validator on.
+// a run that debugs against Stage data (security review TM-6), over TLS, as DB_TLS=false is refused for it. It says
+// nothing with the validator on.
 func warnDecodeOnly(cfg *Config) {
 	if cfg.Auth.ValidatorEnabled {
 		return
@@ -53,7 +54,8 @@ func warnNoProductionHosts(cfg *Config) {
 // hosts it checks against, not the hosts. It holds no secret, no person's address and no wallet address: hosts, ids,
 // group names, counts (the abuse limits among them: how many waiting claims one person may have and how many reads a
 // minute), and the last four characters of the treasury wallet. It also warns when DB_TLS=false cleared a tls= that
-// DATABASE_URL asked for.
+// DATABASE_URL asked for, which can only be for a database on this machine: loadConfig refuses DB_TLS=false for any
+// other.
 func logSecuritySettings(cfg *Config) {
 	listen := cfg.ListenHost
 	if listen == "" {
